@@ -1,0 +1,15 @@
+#!/bin/bash
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+export TERM=xterm-256color
+
+if [[ "$1" == "--max" ]]; then
+    shift
+    # Launch in fullscreen Konsole with font size 5
+    konsole --fullscreen --profile MatrixCam -e bash -c "
+        source '$SCRIPT_DIR/.venv/bin/activate'
+        python '$SCRIPT_DIR/matrixcam' $*
+    " 2>/dev/null
+else
+    source "$SCRIPT_DIR/.venv/bin/activate"
+    python "$SCRIPT_DIR/matrixcam" "$@"
+fi

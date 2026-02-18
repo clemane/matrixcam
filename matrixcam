@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""matrixcam — You ARE the Matrix. Rain falls only on you."""
+
+import argparse
+import os
+import random
+import select
+import sys
+import termios
+import tty
+
+import cv2
+import numpy as np
+
+CHARS_MED = b"0123456789+-=~<>"
+TRAIL_LENGTH = 22
+
+HOME_B = b'\033[H'
+NL_B = b'\n'
+
+# Color themes: (R_mult, G_mult, B_mult) — intensity applied to brightness
+THEMES = {
+    'green':   (0, 1, 0),
+    'pink':    (1, 0.2, 0.6),
+    'cyan':    (0, 0.8, 1),
+    'red':     (1, 0.1, 0),
+    'blue':    (0.1, 0.3, 1),
+    'yellow':  (1, 0.9, 0),
+    'purple':  (0.6, 0, 1),
+    'white':   (1, 1, 1),
+}
+THEME_NAMES = list(THEMES.keys())
+
+def build_color_codes(theme_name):
+    """Build 256 ANSI color codes for a given theme."""
+    rm, gm, bm = THEMES[theme_name]
+    codes = [None] * 256
+    for i in range(256):
+        q = (i >> 2) << 2
+        if q < 180:
+            r, g, b = int(q * rm), int(q * gm), int(q * bm)
+        else:
+            # Glow: blend toward white
+            w = (q - 180) / 75
+            r = int(q * rm + w * (255 - q * rm) * 0.7)
+            g = int(q * gm + w * (255 - q * gm) * 0.7)
+            b = int(q * bm + w * (255 - q * bm) * 0.7)
+        r, g, b = min(255, r), min(255, g), min(255, b)
+        codes[i] = f'\033[38;2;{r};{g};{b}m'.encode()
+    return codes
+
+# Brightness mapping LUT
+GREEN_LUT = np.array([int((b / 255.0) ** 1.3 * 205 + 50) for b in range(256)], dtype=np.uint8)
+
+
+def run(camera_id: int, mirror: bool):
+    cap = cv2.VideoCapture(camera_id)
+    if not cap.isOpened():
+        print(f"Error: Cannot open camera {camera_id}")
+        sys.exit(1)
+
+    fd = sys.stdin.fileno()
+    old_term = termios.tcgetattr(fd)
+    tty.setcbreak(fd)
+    out_fd = sys.stdout.fileno()
+
+    os.write(out_fd, b'\033[?25l\033[2J')
+
+    clahe = cv2.createCLAHE(clipLimit=4.0, tileGridSize=(8, 8))
+    gamma = 0.6
+    auto_gamma = True
+    target_brightness = 130
+    prev_gamma = -1.0
+    gamma_lut = None
+    theme_idx = 0
+    color_codes = build_color_codes(THEME_NAMES[theme_idx])
+
+    cols, rows = os.get_terminal_size()
+    rows -= 2
+    cols -= 1
+
+    def make_drops():
+        # Flat numpy arrays for all drops: y, speed, length per column
+        # More drops = fewer gaps
+        n_drops = random.randint(5, 7)
+        ys = np.random.uniform(-rows, rows, (cols, n_drops))
+        speeds = np.random.uniform(0.5, 2.0, (cols, n_drops))
+        lengths = np.random.randint(14, TRAIL_LENGTH + 1, (cols, n_drops))
+        return ys, speeds, lengths, n_drops
+
+    drop_ys, drop_spds, drop_lens, n_drops = make_drops()
+
+    # Char grid as flat bytes array
+    chars_pool = list(CHARS_MED)
+    char_grid = np.random.choice(chars_pool, size=(rows, cols))
+    # Pre-encode to bytes
+    char_bytes = np.empty((rows, cols), dtype='S1')
+    for y in range(rows):
+        for x in range(cols):
+            char_bytes[y, x] = bytes([char_grid[y, x]]) if isinstance(char_grid[y, x], int) else char_grid[y, x]
+
+    speed_mult = 1.0
+    frame_count = 0
+
+    try:
+        while True:
+            if select.select([sys.stdin], [], [], 0)[0]:
+                key = sys.stdin.read(1)
+                if key in ('q', 'Q', '\x1b'):
+                    break
+                if key == 'm':
+                    mirror = not mirror
+                if key in ('-', '_'):
+                    speed_mult = max(0.2, speed_mult - 0.2)
+                if key in ('+', '='):
+                    speed_mult = min(5.0, speed_mult + 0.2)
+                if key in ('a', 'A'):
+                    auto_gamma = False
+                    gamma = max(0.2, gamma - 0.1)
+                if key in ('z', 'Z'):
+                    auto_gamma = False
+                    gamma = min(1.5, gamma + 0.1)
+                if key in ('g', 'G'):
+                    auto_gamma = not auto_gamma
+                if key in ('c', 'C'):
+                    theme_idx = (theme_idx + 1) % len(THEME_NAMES)
+                    color_codes = build_color_codes(THEME_NAMES[theme_idx])
+
+            new_c, new_r = os.get_terminal_size()
+            new_r -= 2
+            new_c -= 1
+            if new_r != rows or new_c != cols:
+                rows, cols = new_r, new_c
+                drop_ys, drop_spds, drop_lens, n_drops = make_drops()
+                char_grid = np.random.choice(chars_pool, size=(rows, cols))
+                char_bytes = np.empty((rows, cols), dtype='S1')
+                for y in range(rows):
+                    for x in range(cols):
+                        char_bytes[y, x] = bytes([char_grid[y, x]]) if isinstance(char_grid[y, x], int) else char_grid[y, x]
+                os.write(out_fd, b'\033[2J')
+
+            if rows < 5 or cols < 10:
+                continue
+
+            ret, frame = cap.read()
+            if not ret:
+                continue
+
+            if mirror:
+                frame = cv2.flip(frame, 1)
+
+            frame = cv2.resize(frame, (cols, rows))
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            gray_norm = clahe.apply(gray)
+
+            # Auto gamma
+            if auto_gamma:
+                mean_b = max(1.0, float(np.mean(gray_norm)))
+                ideal = np.log(target_brightness / 255.0) / np.log(mean_b / 255.0)
+                gamma = gamma * 0.8 + float(np.clip(ideal, 0.2, 1.5)) * 0.2
+
+            if gamma_lut is None or abs(gamma - prev_gamma) > 0.01:
+                gamma_lut = np.array([((i / 255.0) ** gamma) * 255
+                                      for i in range(256)], dtype=np.uint8)
+                prev_gamma = gamma
+
+            gray_norm = cv2.LUT(gray_norm, gamma_lut)
+
+            # Vectorized green mapping
+            green_map = GREEN_LUT[gray_norm]
+
+            # Flicker chars (~3% per frame)
+            frame_count += 1
+            if frame_count % 2 == 0:
+                n_flicker = max(1, (rows * cols) // 30)
+                fy = np.random.randint(0, rows, n_flicker)
+                fx = np.random.randint(0, cols, n_flicker)
+                new_chars = np.random.choice(chars_pool, n_flicker)
+                for k in range(n_flicker):
+                    char_bytes[fy[k], fx[k]] = bytes([new_chars[k]]) if isinstance(new_chars[k], int) else new_chars[k]
+
+            # Update drops + build rain mask (vectorized per column)
+            rain_mask = np.zeros((rows, cols), dtype=np.bool_)
+            head_boost = np.zeros((rows, cols), dtype=np.int16)
+
+            for x in range(cols):
+                for d in range(n_drops):
+                    y_pos = drop_ys[x, d]
+                    head_y = int(y_pos)
+
+                    # Depth speed
+                    if 0 <= head_y < rows:
+                        depth = gray_norm[head_y, x] / 255.0
+                    else:
+                        depth = 0.5
+                    drop_ys[x, d] += drop_spds[x, d] * speed_mult * (0.3 + depth * 1.4)
+                    head_y = int(drop_ys[x, d])
+
+                    ln = int(drop_lens[x, d])
+                    lo = max(0, head_y - ln + 1)
+                    hi = min(rows, head_y + 1)
+                    if lo < hi:
+                        rain_mask[lo:hi, x] = True
+                        if 0 <= head_y < rows:
+                            head_boost[head_y, x] = max(head_boost[head_y, x], 60)
+                        for r in range(max(0, head_y - 2), min(rows, head_y)):
+                            head_boost[r, x] = max(head_boost[r, x], 25)
+
+                    if head_y - ln > rows:
+                        drop_ys[x, d] = random.uniform(-15, -1)
+                        drop_spds[x, d] = random.uniform(0.5, 2.0)
+                        drop_lens[x, d] = random.randint(14, TRAIL_LENGTH)
+
+            # Combine: rain=full, bg=40%
+            green_final = np.clip(green_map.astype(np.int16) + head_boost, 0, 255)
+            green_bg = (green_map * 0.4).astype(np.int16)
+            green_out = np.where(rain_mask, green_final, green_bg).astype(np.uint8)
+
+            # Quantize to reduce color changes
+            green_out = (green_out >> 2) << 2
+
+            # Render
+            buf = bytearray(HOME_B)
+            prev_g = -1
+
+            for y in range(rows):
+                row_g = green_out[y]
+                row_c = char_bytes[y]
+                for x in range(cols):
+                    g = row_g[x]
+                    if g != prev_g:
+                        buf += color_codes[g]
+                        prev_g = g
+                    buf += row_c[x]
+                buf += NL_B
+
+            # Status bar
+            ag_str = "(auto)" if auto_gamma else ""
+            theme = THEME_NAMES[theme_idx]
+            status = f" {theme} | g:{gamma:.1f}{ag_str} spd:{speed_mult:.1f}x | [c]olor [g]amma [a/z]bright [+/-]speed [m]irror [q]uit "
+            buf += f'\033[38;2;0;180;0m\033[48;2;0;30;0m{status[:cols]}\033[0m'.encode()
+
+            os.write(out_fd, bytes(buf))
+
+    finally:
+        cap.release()
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_term)
+        os.write(out_fd, b'\033[?25h\033[0m\033[2J\033[H')
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Matrix rain falls only on you")
+    parser.add_argument("-c", "--camera", type=int, default=0, help="Camera ID (default: 0)")
+    parser.add_argument("--no-mirror", action="store_true", help="Disable mirror mode")
+    args = parser.parse_args()
+
+    run(args.camera, not args.no_mirror)
+
+
+if __name__ == "__main__":
+    main()
